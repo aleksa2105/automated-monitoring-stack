@@ -1,0 +1,25 @@
+input {
+  kafka {
+    bootstrap_servers => "{% for h in groups['quorum'] %}{{ hostvars[h].ansible_host }}:{{ kafka_client_port }}{{ ',' if not loop.last else '' }}{% endfor %}"
+    topics => ["{{ kafka_os_logs_topic }}"]
+    group_id => "logstash-monitoring"
+    auto_offset_reset => "latest"
+    codec => "plain"
+  }
+}
+
+filter {
+  if [message] =~ /^\s*\{/ {
+    json {
+      source => "message"
+      skip_on_invalid_json => true
+    }
+  }
+}
+
+output {
+  elasticsearch {
+    hosts => [{% for h in groups['quorum'] %}"http://{{ hostvars[h].ansible_host }}:{{ es_http_port }}"{{ ", " if not loop.last else "" }}{% endfor %}]
+    index => "os-logs-%{+YYYY.MM.dd}"
+  }
+}

@@ -1,0 +1,41 @@
+---
+- name: Cleanly Tear Down Automated Monitoring Stack (Scoped to mtel_monitoring)
+  hosts: all
+  become: true
+  vars:
+    purge_data: true
+
+  tasks:
+    - name: Check if stack docker-compose.yml exists
+      ansible.builtin.stat:
+        path: "{{ stack_dir }}/docker-compose.yml"
+      register: compose_file
+
+    - name: Stop and remove mtel_monitoring containers and network
+      ansible.builtin.command:
+        cmd: docker compose -p {{ compose_project }} down -v --remove-orphans
+        chdir: "{{ stack_dir }}"
+      when: compose_file.stat.exists
+
+    - name: Remove isolated rsyslog Kafka drop-in
+      ansible.builtin.file:
+        path: /etc/rsyslog.d/90-monitoring-kafka.conf
+        state: absent
+      register: rsyslog_removed
+
+    - name: Restart rsyslog if drop-in was removed
+      ansible.builtin.service:
+        name: rsyslog
+        state: restarted
+      when: rsyslog_removed.changed
+
+    - name: Remove isolated Elasticsearch sysctl drop-in
+      ansible.builtin.file:
+        path: /etc/sysctl.d/99-monitoring-es.conf
+        state: absent
+
+    - name: Remove /opt/monitoring directory
+      ansible.builtin.file:
+        path: "{{ stack_dir }}"
+        state: absent
+      when: purge_data | bool

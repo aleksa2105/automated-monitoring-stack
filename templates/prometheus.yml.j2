@@ -1,0 +1,13 @@
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+
+scrape_configs:
+  - job_name: "telegraf"
+    static_configs:
+{% for h in groups['all'] %}
+      - targets: ["{{ hostvars[h].ansible_host }}:{{ telegraf_port }}"]
+        labels:
+          node: "{{ h }}"
+          role: "{{ 'quorum' if h in groups['quorum'] else 'client' }}"
+{% endfor %}

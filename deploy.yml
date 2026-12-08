@@ -1,0 +1,431 @@
+---
+- name: Deploy Automated Monitoring Stack (Day 1 Foundation)
+  hosts: all
+  become: true
+
+  handlers:
+    - name: Restart telegraf
+      ansible.builtin.command:
+        cmd: docker compose -p {{ compose_project }} restart telegraf
+        chdir: "{{ stack_dir }}"
+      when: stack_was_running | default(false) | bool
+
+    - name: Restart logstash
+      ansible.builtin.command:
+        cmd: docker compose -p {{ compose_project }} restart logstash
+        chdir: "{{ stack_dir }}"
+      when: stack_was_running | default(false) | bool
+
+    - name: Restart prometheus
+      ansible.builtin.command:
+        cmd: docker compose -p {{ compose_project }} restart prometheus
+        chdir: "{{ stack_dir }}"
+      when: stack_was_running | default(false) | bool
+
+    - name: Restart grafana
+      ansible.builtin.command:
+        cmd: docker compose -p {{ compose_project }} restart grafana
+        chdir: "{{ stack_dir }}"
+      when: stack_was_running | default(false) | bool
+
+    - name: Restart nginx
+      ansible.builtin.command:
+        cmd: docker compose -p {{ compose_project }} restart nginx
+        chdir: "{{ stack_dir }}"
+      when: stack_was_running | default(false) | bool
+
+  tasks:
+    # -------------------------------------------------------------------------
+    # 1. Pre-Flight Shared-Server Safety Checks
+    # -------------------------------------------------------------------------
+    - name: Compute shifted host ports required on this node
+      ansible.builtin.set_fact:
+        node_ports: >-
+          {{
+            [telegraf_port]
+            + ([kafka_client_port, kafka_controller_port, es_http_port, es_transport_port] if 'quorum' in group_names else [])
+            + ([nginx_https_port, prometheus_port] if 'ui' in group_names else [])
+          }}
+      tags: [preflight, deploy]
+
+    - name: Check shifted ports for collisions with colleagues' workloads
+      ansible.builtin.shell: |
+        set -euo pipefail
+        own_ports=$(docker ps --filter "label=com.docker.compose.project={{ compose_project }}" 2>/dev/null \
+          | grep -oE ':[0-9]+->' | tr -d ':->' | sort -u || true)
+        for p in {{ node_ports | join(' ') }}; do
+          if ss -H -tuln | awk '{print $5}' | grep -qE ":${p}$" && ! echo "$own_ports" | grep -qx "$p"; then
+            echo "Port collision detected on :${p} (bound by a non-{{ compose_project }} process)" >&2
+            exit 1
+          fi
+        done
+      args:
+        executable: /bin/bash
+      changed_when: false
+      tags: [preflight, deploy]
+
+    - name: Check existing stack status and /opt free disk space (MB)
+      ansible.builtin.shell: |
+        running=$(docker ps -q --filter "label=com.docker.compose.project={{ compose_project }}" 2>/dev/null | wc -l || echo 0)
+        disk_mb=$(df -Pk /opt | awk 'NR==2 {print int($4/1024)}')
+        echo "${running}:${disk_mb}"
+      changed_when: false
+      register: host_headroom
+      tags: [preflight, deploy]
+
+    - name: Record whether stack containers were already running
+      ansible.builtin.set_fact:
+        stack_was_running: "{{ (host_headroom.stdout.split(':')[0] | int) > 0 }}"
+      tags: [preflight, deploy]
+
+    - name: Assert sufficient free RAM and /opt disk space
+      vars:
+        opt_free_mb: "{{ host_headroom.stdout.split(':')[1] | int }}"
+        min_ram_mb: "{{ (1536 if stack_was_running else 4096) if 'quorum' in group_names else 512 }}"
+        min_disk_mb: "{{ 10240 if 'quorum' in group_names else 2048 }}"
+      ansible.builtin.assert:
+        that:
+          - ansible_memory_mb.nocache.free >= (min_ram_mb | int)
+          - (opt_free_mb | int) >= (min_disk_mb | int)
+        fail_msg: >-
+          Insufficient resources on {{ inventory_hostname }}:
+          available RAM={{ ansible_memory_mb.nocache.free }}MB (need {{ min_ram_mb }}MB),
+          free /opt={{ opt_free_mb }}MB (need {{ min_disk_mb }}MB).
+      tags: [preflight, deploy]
+
+    # -------------------------------------------------------------------------
+    # 2. Non-Intrusive Host Preparation (Docker, sysctl, /opt/monitoring)
+    # -------------------------------------------------------------------------
+    - name: Check if Docker Compose v2 is already installed
+      ansible.builtin.command: docker compose version
+      changed_when: false
+      failed_when: false
+      register: compose_check
+      tags: [deploy]
+
+    - name: Install Docker and Compose v2 only if missing (no apt upgrade)
+      ansible.builtin.apt:
+        name:
+          - docker.io
+          - docker-compose-v2
+        state: present
+        update_cache: true
+      when: compose_check.rc != 0
+      tags: [deploy]
+
+    - name: Ensure Docker daemon is running
+      ansible.builtin.service:
+        name: docker
+        state: started
+      tags: [deploy]
+
+    - name: Read current vm.max_map_count on quorum nodes
+      ansible.builtin.command: sysctl -n vm.max_map_count
+      changed_when: false
+      register: vm_map_count
+      when: "'quorum' in group_names"
+      tags: [deploy]
+
+    - name: Raise vm.max_map_count to 262144 for Elasticsearch if lower
+      when:
+        - "'quorum' in group_names"
+        - (vm_map_count.stdout | int) < 262144
+      tags: [deploy]
+      block:
+        - name: Write isolated sysctl drop-in /etc/sysctl.d/99-monitoring-es.conf
+          ansible.builtin.copy:
+            dest: /etc/sysctl.d/99-monitoring-es.conf
+            content: "vm.max_map_count = 262144\n"
+            mode: "0644"
+
+        - name: Apply sysctl drop-in
+          ansible.builtin.command: sysctl -p /etc/sysctl.d/99-monitoring-es.conf
+
+    - name: Create isolated /opt/monitoring directories
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        mode: "0755"
+      loop:
+        - "{{ stack_dir }}"
+        - "{{ stack_dir }}/config"
+        - "{{ stack_dir }}/certs"
+        - "{{ stack_dir }}/data"
+      tags: [deploy]
+
+    - name: Create quorum data directories with container UID ownership
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        owner: "1000"
+        group: "1000"
+        mode: "0755"
+      loop:
+        - "{{ stack_dir }}/data/kafka"
+        - "{{ stack_dir }}/data/elasticsearch"
+      when: "'quorum' in group_names"
+      tags: [deploy]
+
+    - name: Create UI/metrics data directories with container UID ownership
+      ansible.builtin.file:
+        path: "{{ item.path }}"
+        state: directory
+        owner: "{{ item.uid }}"
+        group: "{{ item.uid }}"
+        mode: "0755"
+      loop:
+        - { path: "{{ stack_dir }}/data/prometheus", uid: "65534" }
+        - { path: "{{ stack_dir }}/data/grafana", uid: "472" }
+      when: "'ui' in group_names"
+      tags: [deploy]
+
+    # -------------------------------------------------------------------------
+    # 3. Render Minimal Service Configurations & Launch Containers
+    # -------------------------------------------------------------------------
+    - name: Generate self-signed HTTPS SAN certificate for Nginx (:448)
+      ansible.builtin.command: >
+        openssl req -x509 -nodes -days 365 -newkey rsa:2048
+        -keyout {{ stack_dir }}/certs/tls.key
+        -out {{ stack_dir }}/certs/tls.crt
+        -subj "/CN={{ ansible_host }}/O=mtel-monitoring"
+        -addext "subjectAltName=IP:{{ hostvars['s1'].ansible_host }},IP:{{ hostvars['s3'].ansible_host }}"
+      args:
+        creates: "{{ stack_dir }}/certs/tls.crt"
+      when: "'ui' in group_names"
+      tags: [deploy]
+
+    - name: Render Telegraf configuration
+      ansible.builtin.template:
+        src: templates/telegraf.conf.j2
+        dest: "{{ stack_dir }}/config/telegraf.conf"
+        mode: "0644"
+      notify: Restart telegraf
+      tags: [deploy]
+
+    - name: Render Logstash pipeline configuration
+      ansible.builtin.template:
+        src: templates/logstash.conf.j2
+        dest: "{{ stack_dir }}/config/logstash.conf"
+        mode: "0644"
+      when: "'ingestion' in group_names"
+      notify: Restart logstash
+      tags: [deploy]
+
+    - name: Render UI & Prometheus configurations on S1
+      when: "'ui' in group_names"
+      tags: [deploy]
+      block:
+        - name: Render Prometheus scrape configuration
+          ansible.builtin.template:
+            src: templates/prometheus.yml.j2
+            dest: "{{ stack_dir }}/config/prometheus.yml"
+            mode: "0644"
+          notify: Restart prometheus
+
+        - name: Render Grafana datasources provisioning
+          ansible.builtin.template:
+            src: templates/grafana-datasources.yml.j2
+            dest: "{{ stack_dir }}/config/grafana-datasources.yml"
+            mode: "0644"
+          notify: Restart grafana
+
+        - name: Render Nginx HTTPS (:448) reverse-proxy configuration
+          ansible.builtin.template:
+            src: templates/nginx.conf.j2
+            dest: "{{ stack_dir }}/config/nginx.conf"
+            mode: "0644"
+          notify: Restart nginx
+
+    - name: Render Docker Compose specification
+      ansible.builtin.template:
+        src: templates/docker-compose.yml.j2
+        dest: "{{ stack_dir }}/docker-compose.yml"
+        mode: "0644"
+      tags: [deploy]
+
+    - name: Start isolated monitoring containers
+      ansible.builtin.command:
+        cmd: docker compose -p {{ compose_project }} up -d --remove-orphans
+        chdir: "{{ stack_dir }}"
+      register: compose_up
+      changed_when: >-
+        'Started' in compose_up.stderr or
+        'Created' in compose_up.stderr or
+        'Recreated' in compose_up.stderr
+      tags: [deploy]
+
+    - name: Flush config-reload handlers before verification
+      ansible.builtin.meta: flush_handlers
+      tags: [deploy]
+
+    # -------------------------------------------------------------------------
+    # 4. Quorum Readiness & Kafka Topic Bootstrap
+    # -------------------------------------------------------------------------
+    - name: Wait for Kafka (:9097) and Elasticsearch (:9205) listeners on quorum nodes
+      ansible.builtin.wait_for:
+        host: "{{ ansible_host }}"
+        port: "{{ item }}"
+        timeout: 120
+      loop:
+        - "{{ kafka_client_port }}"
+        - "{{ es_http_port }}"
+      when: "'quorum' in group_names"
+      tags: [deploy]
+
+    - name: Check existing Kafka topics on S1
+      ansible.builtin.command: >
+        docker exec {{ compose_project }}-kafka-1
+        /opt/kafka/bin/kafka-topics.sh
+        --bootstrap-server {{ ansible_host }}:{{ kafka_client_port }} --list
+      changed_when: false
+      register: kafka_topics
+      retries: 6
+      delay: 5
+      until: kafka_topics.rc == 0
+      when: inventory_hostname == 's1'
+      tags: [deploy]
+
+    - name: Create replicated os-logs Kafka topic (RF=3, min.insync.replicas=2)
+      ansible.builtin.command: >
+        docker exec {{ compose_project }}-kafka-1
+        /opt/kafka/bin/kafka-topics.sh
+        --bootstrap-server {{ ansible_host }}:{{ kafka_client_port }}
+        --create --if-not-exists
+        --topic {{ kafka_os_logs_topic }}
+        --partitions 3
+        --replication-factor 3
+        --config min.insync.replicas=2
+      retries: 6
+      delay: 5
+      register: topic_create
+      until: topic_create.rc == 0
+      when:
+        - inventory_hostname == 's1'
+        - kafka_os_logs_topic not in kafka_topics.stdout_lines
+      tags: [deploy]
+
+    # -------------------------------------------------------------------------
+    # 5. Non-Destructive Host rsyslog -> Kafka Drop-In
+    # -------------------------------------------------------------------------
+    - name: Install rsyslog-kafka module (no package upgrades)
+      ansible.builtin.apt:
+        name: rsyslog-kafka
+        state: present
+        update_cache: true
+      tags: [deploy, rsyslog]
+
+    - name: Configure and validate isolated /etc/rsyslog.d/90-monitoring-kafka.conf
+      tags: [deploy, rsyslog]
+      block:
+        - name: Render rsyslog Kafka drop-in with async non-blocking queue
+          ansible.builtin.template:
+            src: templates/90-monitoring-kafka.conf.j2
+            dest: /etc/rsyslog.d/90-monitoring-kafka.conf
+            mode: "0644"
+          register: rsyslog_cfg
+
+        - name: Validate rsyslog syntax before reload
+          ansible.builtin.command: rsyslogd -N1
+          changed_when: false
+          when: rsyslog_cfg.changed
+
+        - name: Restart rsyslog to enable Kafka log forwarding
+          ansible.builtin.service:
+            name: rsyslog
+            state: restarted
+          when: rsyslog_cfg.changed
+      rescue:
+        - name: Roll back rsyslog drop-in on validation failure
+          ansible.builtin.file:
+            path: /etc/rsyslog.d/90-monitoring-kafka.conf
+            state: absent
+
+        - name: Fail safely after restoring host rsyslog state
+          ansible.builtin.fail:
+            msg: "rsyslogd -N1 validation failed; /etc/rsyslog.d/90-monitoring-kafka.conf was cleanly rolled back."
+
+    # -------------------------------------------------------------------------
+    # 6. Post-Deploy Verification & HPE iLO 4 OOB Discovery Probe
+    # -------------------------------------------------------------------------
+    - name: Verify 3-node Elasticsearch quorum cluster health
+      ansible.builtin.uri:
+        url: "http://{{ ansible_host }}:{{ es_http_port }}/_cluster/health?wait_for_nodes=3&timeout=30s"
+        return_content: true
+      register: es_health
+      retries: 6
+      delay: 5
+      until:
+        - es_health.status == 200
+        - es_health.json.number_of_nodes == 3
+        - es_health.json.status in ['green', 'yellow']
+      when: inventory_hostname == 's1'
+      tags: [verify]
+
+    - name: Verify Prometheus (:9095) and Nginx -> Grafana (:448) readiness on S1
+      ansible.builtin.uri:
+        url: "{{ item }}"
+        validate_certs: false
+      loop:
+        - "http://{{ ansible_host }}:{{ prometheus_port }}/-/ready"
+        - "https://{{ ansible_host }}:{{ nginx_https_port }}/api/health"
+      retries: 10
+      delay: 3
+      register: ui_check
+      until: ui_check.status == 200
+      when: "'ui' in group_names"
+      tags: [verify]
+
+    - name: Probe all 4 HPE iLO 4 OOB controllers (REST :443 & SSH :22) from S2
+      ansible.builtin.command:
+        argv:
+          - python3
+          - -c
+          - |
+            import json, socket, ssl, urllib.request
+            targets = {
+            {% for h in groups['all'] %}
+              "{{ h }}": "{{ hostvars[h].ilo_ip }}"{{ "," if not loop.last else "" }}
+            {% endfor %}
+            }
+            ctx = ssl.create_default_context()
+            ctx.check_hostname = False
+            ctx.verify_mode = ssl.CERT_NONE
+            try:
+                ctx.set_ciphers("DEFAULT:@SECLEVEL=1")
+            except Exception:
+                pass
+            report = {}
+            for node, ip in targets.items():
+                entry = {"ilo_ip": ip, "ssh_22": False, "https_443": None, "redfish_root": None}
+                try:
+                    with socket.create_connection((ip, 22), timeout=3):
+                        entry["ssh_22"] = True
+                except Exception:
+                    pass
+                try:
+                    req = urllib.request.Request(f"https://{ip}/rest/v1/", headers={"Accept": "application/json"})
+                    with urllib.request.urlopen(req, timeout=5, context=ctx) as resp:
+                        entry["https_443"] = resp.status
+                        data = json.loads(resp.read().decode("utf-8", errors="ignore"))
+                        entry["redfish_root"] = {
+                            "Name": data.get("Name"),
+                            "RedfishVersion": data.get("RedfishVersion") or data.get("ServiceVersion"),
+                            "OemHpe": list((data.get("Oem") or {}).keys()),
+                        }
+                except Exception as exc:
+                    entry["https_443"] = str(exc)
+                report[node] = entry
+            print(json.dumps(report, indent=2))
+      changed_when: false
+      failed_when: false
+      register: ilo_probe
+      when: "'ingestion' in group_names"
+      tags: [verify, oob_probe]
+
+    - name: Display HPE iLO 4 OOB probe results for Day 2 calibration
+      ansible.builtin.debug:
+        var: ilo_probe.stdout_lines
+      when:
+        - "'ingestion' in group_names"
+        - ilo_probe.stdout is defined
+      tags: [verify, oob_probe]

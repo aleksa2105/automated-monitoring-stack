@@ -103,3 +103,23 @@ flowchart TB
 | **S3 Failure** | 2/3 · Transparent | ES transitions to yellow status, Kafka continues with 2 brokers (S1 + S2), and all active UI, metrics, and log ingestion pipelines continue uninterrupted. |
 | **S4 Failure** | 3/3 · Healthy (Green) | Client-side failure — Grafana triggers an alert while the out-of-band HPE iLO 4 chip reports hardware status via S2. The monitoring cluster (`S1–S3`) remains unaffected. |
 | **Loss of 2 of S1–S3** | 1/3 · Halted | Quorum is lost — Kafka and ES intentionally halt writes to prevent split-brain (design boundary of a 3-node cluster). |
+
+---
+
+## Quick Start (Ansible + Docker Compose)
+
+All services deploy isolated under `/opt/monitoring/` (Compose project `mtel_monitoring`) with explicit container memory limits and `+5` shifted ports:
+
+```bash
+# 1. Run non-destructive pre-flight checks (shifted ports, RAM, /opt disk)
+ansible-playbook -i inventory.ini deploy.yml --tags preflight -K
+
+# 2. Deploy the monitoring stack across S1–S4 (idempotent)
+ansible-playbook -i inventory.ini deploy.yml -K
+
+# 3. Re-run HPE iLO 4 out-of-band probe from S2 only
+ansible-playbook -i inventory.ini deploy.yml --tags oob_probe -K
+
+# 4. Clean teardown (removes only mtel_monitoring resources & rsyslog drop-in)
+ansible-playbook -i inventory.ini teardown.yml -K
+```

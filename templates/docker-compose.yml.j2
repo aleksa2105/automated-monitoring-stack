@@ -1,0 +1,160 @@
+services:
+  telegraf:
+    image: {{ telegraf_image }}
+    restart: unless-stopped
+    mem_limit: 128m
+    hostname: {{ inventory_hostname }}
+    ports:
+      - "{{ telegraf_port }}:{{ telegraf_port }}"
+    environment:
+      HOST_PROC: /hostfs/proc
+      HOST_SYS: /hostfs/sys
+      HOST_ETC: /hostfs/etc
+      HOST_MOUNT_PREFIX: /hostfs
+    volumes:
+      - ./config/telegraf.conf:/etc/telegraf/telegraf.conf:ro
+      - /:/hostfs:ro
+      - /sys:/hostfs/sys:ro
+      - /proc:/hostfs/proc:ro
+    networks:
+      - monitoring_net
+{% if 'quorum' in group_names %}
+
+  kafka:
+    image: {{ kafka_image }}
+    restart: unless-stopped
+    mem_limit: 1g
+    ports:
+      - "{{ kafka_client_port }}:{{ kafka_client_port }}"
+      - "{{ kafka_controller_port }}:{{ kafka_controller_port }}"
+    environment:
+      CLUSTER_ID: "{{ kafka_cluster_id }}"
+      KAFKA_NODE_ID: "{{ node_id }}"
+      KAFKA_PROCESS_ROLES: "broker,controller"
+      KAFKA_LISTENERS: "PLAINTEXT://0.0.0.0:{{ kafka_client_port }},CONTROLLER://0.0.0.0:{{ kafka_controller_port }}"
+      KAFKA_ADVERTISED_LISTENERS: "PLAINTEXT://{{ ansible_host }}:{{ kafka_client_port }}"
+      KAFKA_CONTROLLER_LISTENER_NAMES: "CONTROLLER"
+      KAFKA_INTER_BROKER_LISTENER_NAME: "PLAINTEXT"
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: "CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT"
+      KAFKA_CONTROLLER_QUORUM_VOTERS: "{% for h in groups['quorum'] %}{{ hostvars[h].node_id }}@{{ hostvars[h].ansible_host }}:{{ kafka_controller_port }}{{ ',' if not loop.last else '' }}{% endfor %}"
+      KAFKA_LOG_DIRS: "/var/lib/kafka/data"
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: "3"
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: "3"
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: "2"
+      KAFKA_DEFAULT_REPLICATION_FACTOR: "3"
+      KAFKA_MIN_INSYNC_REPLICAS: "2"
+      KAFKA_LOG_RETENTION_HOURS: "168"
+      KAFKA_HEAP_OPTS: "-Xms512m -Xmx512m"
+    volumes:
+      - ./data/kafka:/var/lib/kafka/data
+    networks:
+      - monitoring_net
+
+  elasticsearch:
+    image: {{ es_image }}
+    restart: unless-stopped
+    mem_limit: 2g
+    ports:
+      - "{{ es_http_port }}:{{ es_http_port }}"
+      - "{{ es_transport_port }}:{{ es_transport_port }}"
+    environment:
+      cluster.name: "mtel-monitoring-es"
+      node.name: "es-{{ inventory_hostname }}"
+      node.roles: "master,data,ingest"
+      network.host: "0.0.0.0"
+      network.publish_host: "{{ ansible_host }}"
+      http.port: "{{ es_http_port }}"
+      transport.port: "{{ es_transport_port }}"
+      discovery.seed_hosts: "{% for h in groups['quorum'] %}{{ hostvars[h].ansible_host }}:{{ es_transport_port }}{{ ',' if not loop.last else '' }}{% endfor %}"
+      cluster.initial_master_nodes: "{% for h in groups['quorum'] %}es-{{ h }}{{ ',' if not loop.last else '' }}{% endfor %}"
+      xpack.security.enabled: "false"
+      ES_JAVA_OPTS: "-Xms1g -Xmx1g"
+    ulimits:
+      memlock:
+        soft: -1
+        hard: -1
+    volumes:
+      - ./data/elasticsearch:/usr/share/elasticsearch/data
+    networks:
+      - monitoring_net
+{% endif %}
+{% if 'ingestion' in group_names %}
+
+  logstash:
+    image: {{ logstash_image }}
+    restart: unless-stopped
+    mem_limit: 1g
+    environment:
+      LS_JAVA_OPTS: "-Xms512m -Xmx512m"
+      XPACK_MONITORING_ENABLED: "false"
+    volumes:
+      - ./config/logstash.conf:/usr/share/logstash/pipeline/logstash.conf:ro
+    networks:
+      - monitoring_net
+{% endif %}
+{% if 'ui' in group_names %}
+
+  prometheus:
+    image: {{ prometheus_image }}
+    restart: unless-stopped
+    mem_limit: 512m
+    ports:
+      - "{{ prometheus_port }}:{{ prometheus_port }}"
+    command:
+      - "--config.file=/etc/prometheus/prometheus.yml"
+      - "--storage.tsdb.path=/prometheus"
+      - "--web.listen-address=0.0.0.0:{{ prometheus_port }}"
+      - "--storage.tsdb.retention.time=7d"
+    volumes:
+      - ./config/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./data/prometheus:/prometheus
+    networks:
+      - monitoring_net
+
+  grafana:
+    image: {{ grafana_image }}
+    restart: unless-stopped
+    mem_limit: 256m
+    environment:
+      GF_SECURITY_ADMIN_USER: "{{ grafana_admin_user }}"
+      GF_SECURITY_ADMIN_PASSWORD: "{{ grafana_admin_password }}"
+      GF_SERVER_ROOT_URL: "https://{{ ansible_host }}:{{ nginx_https_port }}/"
+    volumes:
+      - ./config/grafana-datasources.yml:/etc/grafana/provisioning/datasources/datasources.yml:ro
+      - ./data/grafana:/var/lib/grafana
+    networks:
+      - monitoring_net
+
+  kibana:
+    image: {{ kibana_image }}
+    restart: unless-stopped
+    mem_limit: 768m
+    environment:
+      SERVER_HOST: "0.0.0.0"
+      SERVER_BASEPATH: "/kibana"
+      SERVER_REWRITEBASEPATH: "true"
+      SERVER_PUBLICBASEURL: "https://{{ ansible_host }}:{{ nginx_https_port }}/kibana"
+      ELASTICSEARCH_HOSTS: '[{% for h in groups["quorum"] %}"http://{{ hostvars[h].ansible_host }}:{{ es_http_port }}"{{ "," if not loop.last else "" }}{% endfor %}]'
+      NODE_OPTIONS: "--max-old-space-size=512"
+    networks:
+      - monitoring_net
+
+  nginx:
+    image: {{ nginx_image }}
+    restart: unless-stopped
+    mem_limit: 128m
+    depends_on:
+      - grafana
+      - kibana
+    ports:
+      - "{{ nginx_https_port }}:{{ nginx_https_port }}"
+    volumes:
+      - ./config/nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./certs:/etc/nginx/certs:ro
+    networks:
+      - monitoring_net
+{% endif %}
+
+networks:
+  monitoring_net:
+    driver: bridge

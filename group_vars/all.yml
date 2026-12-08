@@ -1,0 +1,32 @@
+---
+stack_dir: /opt/monitoring
+compose_project: mtel_monitoring
+
+# Shifted host ports (+5 offset policy)
+nginx_https_port: 448
+prometheus_port: 9095
+kafka_client_port: 9097
+kafka_controller_port: 9098
+es_http_port: 9205
+es_transport_port: 9305
+telegraf_port: 9278
+
+# Pinned container images
+kafka_image: apache/kafka:3.8.1
+es_image: docker.elastic.co/elasticsearch/elasticsearch:8.15.3
+logstash_image: docker.elastic.co/logstash/logstash:8.15.3
+kibana_image: docker.elastic.co/kibana/kibana:8.15.3
+prometheus_image: prom/prometheus:v2.54.1
+grafana_image: grafana/grafana:11.2.2
+telegraf_image: telegraf:1.32
+nginx_image: nginx:1.27-alpine
+
+# Deterministic 22-char base64url UUID for 3-node Kafka KRaft cluster
+kafka_cluster_id: "MkU3OEVBNTcwNTJENDM2Qk"
+kafka_os_logs_topic: "os-logs"
+
+# UI & optional HPE iLO 4 credentials (override via -e or group_vars/vault.yml in Day 2)
+grafana_admin_user: "admin"
+grafana_admin_password: "changeme-mtel"
+ilo_user: "administrator"
+ilo_password: "changeme"
