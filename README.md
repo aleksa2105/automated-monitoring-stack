@@ -111,15 +111,21 @@ flowchart TB
 All services deploy isolated under `/opt/monitoring/` (Compose project `mtel_monitoring`) with explicit container memory limits and `+5` shifted ports:
 
 ```bash
+# 0. Prepare per-host SSH credentials locally (gitignored)
+cp group_vars/vault.yml.example group_vars/vault.yml
+# Edit group_vars/vault.yml with S1–S4 SSH credentials (optionally: ansible-vault encrypt group_vars/vault.yml)
+
 # 1. Run non-destructive pre-flight checks (shifted ports, RAM, /opt disk)
-ansible-playbook -i inventory.ini deploy.yml --tags preflight -K
+ansible-playbook -i inventory.ini deploy.yml --tags preflight
 
 # 2. Deploy the monitoring stack across S1–S4 (idempotent)
-ansible-playbook -i inventory.ini deploy.yml -K
+ansible-playbook -i inventory.ini deploy.yml
 
 # 3. Re-run HPE iLO 4 out-of-band probe from S2 only
-ansible-playbook -i inventory.ini deploy.yml --tags oob_probe -K
+ansible-playbook -i inventory.ini deploy.yml --tags oob_probe
 
 # 4. Clean teardown (removes only mtel_monitoring resources & rsyslog drop-in)
-ansible-playbook -i inventory.ini teardown.yml -K
+ansible-playbook -i inventory.ini teardown.yml
 ```
+
+*(If `group_vars/vault.yml` is encrypted with `ansible-vault`, append `--ask-vault-pass` to each `ansible-playbook` command.)*

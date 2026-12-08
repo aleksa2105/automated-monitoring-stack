@@ -1,4 +1,9 @@
 ---
+# Per-host SSH & sudo credentials loaded automatically from group_vars/vault.yml
+ansible_user: "{{ ssh_creds[inventory_hostname].user }}"
+ansible_password: "{{ ssh_creds[inventory_hostname].pass }}"
+ansible_become_password: "{{ ssh_creds[inventory_hostname].sudo_pass | default(ssh_creds[inventory_hostname].pass, true) }}"
+
 stack_dir: /opt/monitoring
 compose_project: mtel_monitoring
 
