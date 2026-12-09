@@ -51,8 +51,8 @@
     - name: Check shifted ports for collisions with colleagues' workloads
       ansible.builtin.shell: |
         set -euo pipefail
-        own_ports=$(docker ps --filter "label=com.docker.compose.project={{ compose_project }}" 2>/dev/null \
-          | grep -oE ':[0-9]+->' | tr -d ':->' | sort -u || true)
+        own_ports=$(docker ps -q --filter "label=com.docker.compose.project={{ compose_project }}" 2>/dev/null \
+          | xargs -r -n1 docker port 2>/dev/null | awk -F: '{print $NF}' | sort -u || true)
         for p in {{ node_ports | join(' ') }}; do
           if ss -H -tuln | awk '{print $5}' | grep -qE ":${p}$" && ! echo "$own_ports" | grep -qx "$p"; then
             echo "Port collision detected on :${p} (bound by a non-{{ compose_project }} process)" >&2
@@ -85,11 +85,11 @@
         min_disk_mb: "{{ 10240 if 'quorum' in group_names else 2048 }}"
       ansible.builtin.assert:
         that:
-          - ansible_memory_mb.nocache.free >= (min_ram_mb | int)
+          - ansible_facts["memory_mb"]["nocache"]["free"] >= (min_ram_mb | int)
           - (opt_free_mb | int) >= (min_disk_mb | int)
         fail_msg: >-
           Insufficient resources on {{ inventory_hostname }}:
-          available RAM={{ ansible_memory_mb.nocache.free }}MB (need {{ min_ram_mb }}MB),
+          available RAM={{ ansible_facts["memory_mb"]["nocache"]["free"] }}MB (need {{ min_ram_mb }}MB),
           free /opt={{ opt_free_mb }}MB (need {{ min_disk_mb }}MB).
       tags: [preflight, deploy]
 
@@ -403,7 +403,7 @@
                 except Exception:
                     pass
                 try:
-                    req = urllib.request.Request(f"https://{ip}/rest/v1/", headers={"Accept": "application/json"})
+                    req = urllib.request.Request(f"https://{ip}/redfish/v1/", headers={"Accept": "application/json"})
                     with urllib.request.urlopen(req, timeout=5, context=ctx) as resp:
                         entry["https_443"] = resp.status
                         data = json.loads(resp.read().decode("utf-8", errors="ignore"))

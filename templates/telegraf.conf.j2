@@ -53,9 +53,9 @@
 [[inputs.http]]
   urls = [
 {% for h in groups['all'] %}
-    "https://{{ hostvars[h].ilo_ip }}/rest/v1/Systems/1",
-    "https://{{ hostvars[h].ilo_ip }}/rest/v1/Chassis/1/Thermal",
-    "https://{{ hostvars[h].ilo_ip }}/rest/v1/Chassis/1/Power"{{ "," if not loop.last else "" }}
+    "https://{{ hostvars[h].ilo_ip }}/redfish/v1/Systems/1/",
+    "https://{{ hostvars[h].ilo_ip }}/redfish/v1/Chassis/1/Thermal/",
+    "https://{{ hostvars[h].ilo_ip }}/redfish/v1/Chassis/1/Power/"{{ "," if not loop.last else "" }}
 {% endfor %}
   ]
   username = "{{ ilo_user }}"
