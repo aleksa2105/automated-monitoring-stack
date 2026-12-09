@@ -24,6 +24,7 @@ kibana_image: docker.elastic.co/kibana/kibana:8.15.3
 prometheus_image: prom/prometheus:v2.54.1
 grafana_image: grafana/grafana:11.2.2
 telegraf_image: telegraf:1.32
+filebeat_image: docker.elastic.co/beats/filebeat:8.15.3
 nginx_image: nginx:1.27-alpine
 
 # Deterministic 22-char base64url UUID for 3-node Kafka KRaft cluster

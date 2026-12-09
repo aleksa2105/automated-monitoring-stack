@@ -18,6 +18,20 @@ services:
       - /proc:/hostfs/proc:ro
     networks:
       - monitoring_net
+
+  filebeat:
+    image: {{ filebeat_image }}
+    user: "0:0"
+    restart: unless-stopped
+    mem_limit: 256m
+    hostname: {{ inventory_hostname }}
+    command: ["-e", "--strict.perms=false"]
+    volumes:
+      - ./config/filebeat.yml:/usr/share/filebeat/filebeat.yml:ro
+      - ./data/filebeat:/usr/share/filebeat/data
+      - /var/log:/hostfs/var/log:ro
+    networks:
+      - monitoring_net
 {% if 'quorum' in group_names %}
 
   kafka:

@@ -1,0 +1,19 @@
+filebeat.inputs:
+  - type: log
+    enabled: true
+    paths:
+      - /hostfs/var/log/syslog
+      - /hostfs/var/log/auth.log
+      - /hostfs/var/log/kern.log
+    tail_files: true
+    ignore_older: 24h
+
+processors:
+  - drop_fields:
+      fields: ["agent", "ecs"]
+      ignore_missing: true
+
+output.kafka:
+  hosts: [{% for h in groups['quorum'] %}"{{ hostvars[h].ansible_host }}:{{ kafka_client_port }}"{{ ", " if not loop.last else "" }}{% endfor %}]
+  topic: "{{ kafka_os_logs_topic }}"
+  required_acks: 1

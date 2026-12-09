@@ -10,6 +10,12 @@
         chdir: "{{ stack_dir }}"
       when: stack_was_running | default(false) | bool
 
+    - name: Restart filebeat
+      ansible.builtin.command:
+        cmd: docker compose -p {{ compose_project }} restart filebeat
+        chdir: "{{ stack_dir }}"
+      when: stack_was_running | default(false) | bool
+
     - name: Restart logstash
       ansible.builtin.command:
         cmd: docker compose -p {{ compose_project }} restart logstash
@@ -151,6 +157,7 @@
         - "{{ stack_dir }}/config"
         - "{{ stack_dir }}/certs"
         - "{{ stack_dir }}/data"
+        - "{{ stack_dir }}/data/filebeat"
       tags: [deploy]
 
     - name: Create quorum data directories with container UID ownership
@@ -200,6 +207,14 @@
         dest: "{{ stack_dir }}/config/telegraf.conf"
         mode: "0644"
       notify: Restart telegraf
+      tags: [deploy]
+
+    - name: Render Filebeat configuration
+      ansible.builtin.template:
+        src: templates/filebeat.yml.j2
+        dest: "{{ stack_dir }}/config/filebeat.yml"
+        mode: "0600"
+      notify: Restart filebeat
       tags: [deploy]
 
     - name: Render Logstash pipeline configuration
@@ -305,44 +320,21 @@
       tags: [deploy]
 
     # -------------------------------------------------------------------------
-    # 5. Non-Destructive Host rsyslog -> Kafka Drop-In
+    # 5. Ensure Any Legacy Host rsyslog Drop-In Is Removed (100% Containerized)
     # -------------------------------------------------------------------------
-    - name: Install rsyslog-kafka module (no package upgrades)
-      ansible.builtin.apt:
-        name: rsyslog-kafka
-        state: present
-        update_cache: true
-      tags: [deploy, rsyslog]
+    - name: Remove legacy /etc/rsyslog.d/90-monitoring-kafka.conf if present
+      ansible.builtin.file:
+        path: /etc/rsyslog.d/90-monitoring-kafka.conf
+        state: absent
+      register: legacy_rsyslog_dropin
+      tags: [deploy]
 
-    - name: Configure and validate isolated /etc/rsyslog.d/90-monitoring-kafka.conf
-      tags: [deploy, rsyslog]
-      block:
-        - name: Render rsyslog Kafka drop-in with async non-blocking queue
-          ansible.builtin.template:
-            src: templates/90-monitoring-kafka.conf.j2
-            dest: /etc/rsyslog.d/90-monitoring-kafka.conf
-            mode: "0644"
-          register: rsyslog_cfg
-
-        - name: Validate rsyslog syntax before reload
-          ansible.builtin.command: rsyslogd -N1
-          changed_when: false
-          when: rsyslog_cfg.changed
-
-        - name: Restart rsyslog to enable Kafka log forwarding
-          ansible.builtin.service:
-            name: rsyslog
-            state: restarted
-          when: rsyslog_cfg.changed
-      rescue:
-        - name: Roll back rsyslog drop-in on validation failure
-          ansible.builtin.file:
-            path: /etc/rsyslog.d/90-monitoring-kafka.conf
-            state: absent
-
-        - name: Fail safely after restoring host rsyslog state
-          ansible.builtin.fail:
-            msg: "rsyslogd -N1 validation failed; /etc/rsyslog.d/90-monitoring-kafka.conf was cleanly rolled back."
+    - name: Reload host rsyslog if legacy drop-in was removed
+      ansible.builtin.service:
+        name: rsyslog
+        state: restarted
+      when: legacy_rsyslog_dropin.changed
+      tags: [deploy]
 
     # -------------------------------------------------------------------------
     # 6. Post-Deploy Verification & HPE iLO 4 OOB Discovery Probe

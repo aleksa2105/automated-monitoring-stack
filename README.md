@@ -32,14 +32,14 @@ flowchart TB
             S1_UI["Nginx → Grafana & Kibana<br/>(HTTPS :448)"]
             S1_PROM["Prometheus<br/>(Metrics DB :9095)"]
             S1_CORE["Kafka #1 (:9097 / :9098)<br/>Elasticsearch #1 (:9205 / :9305)"]
-            S1_AG["Telegraf OS (:9278)<br/>rsyslog (Ubuntu)"]
+            S1_AG["Telegraf OS (:9278)<br/>Filebeat (OS Logs)"]
         end
 
         subgraph S2["S2: Ingestion & Processing (Quorum #2)"]
-            S2_COL["iLO Collector (Active)<br/>Telegraf SNMP + Python"]
+            S2_COL["iLO Collector (Active)<br/>Telegraf Redfish/SNMP + Python"]
             S2_LS["Logstash (Active)<br/>Log parsing"]
             S2_CORE["Kafka #2 (:9097 / :9098)<br/>Elasticsearch #2 (:9205 / :9305)"]
-            S2_AG["Telegraf OS + iLO (:9278)<br/>rsyslog (Ubuntu)"]
+            S2_AG["Telegraf OS + iLO (:9278)<br/>Filebeat (OS Logs)"]
         end
 
         subgraph S3["S3: Standby & Quorum Node (Quorum #3)"]
@@ -48,12 +48,12 @@ flowchart TB
             S3_COL["iLO Collector (Cold Standby)<br/>(Activated on S2 failure)"]
             S3_LS["Logstash (Hot Standby)<br/>Same Kafka consumer group"]
             S3_CORE["Kafka #3 (:9097 / :9098)<br/>Elasticsearch #3 (:9205 / :9305)"]
-            S3_AG["Telegraf OS (:9278)<br/>rsyslog (Ubuntu)"]
+            S3_AG["Telegraf OS (:9278)<br/>Filebeat (OS Logs)"]
         end
     end
 
     subgraph CLIENT["Client Layer (+ S5, S6...)"]
-        S4["S4: Monitored Server<br/>Applications (Postgres / MySQL / stress-ng)<br/>Telegraf OS (:9278) · rsyslog (Ubuntu)"]
+        S4["S4: Monitored Server<br/>Applications (Postgres / MySQL / stress-ng)<br/>Telegraf OS (:9278) · Filebeat (OS Logs)"]
     end
 
     %% IaC Layer
@@ -61,11 +61,11 @@ flowchart TB
     CN -.->|"SSH :22"| S4
 
     %% OOB Hardware
-    S2_COL -->|"SNMP :161 / REST :443 / SSH :22"| ILO
-    S3_COL -.->|"Standby Failover (SNMP/REST/SSH)"| ILO
+    S2_COL -->|"SNMP :161 / Redfish :443 / SSH :22"| ILO
+    S3_COL -.->|"Standby Failover (SNMP/Redfish/SSH)"| ILO
 
-    %% Log Flow (rsyslog + iLO -> Kafka -> Logstash -> Elasticsearch)
-    S4 -->|"OS logs (rsyslog → Kafka :9097)"| S2_CORE
+    %% Log Flow (Filebeat + iLO -> Kafka -> Logstash -> Elasticsearch)
+    S4 -->|"OS logs (Filebeat → Kafka :9097)"| S2_CORE
     S2_COL -->|"iLO events (Kafka :9097)"| S2_CORE
     S1_CORE <-->|"Quorum & replication (:9098 / :9305)"| S2_CORE
     S2_CORE <-->|"Quorum & replication (:9098 / :9305)"| S3_CORE
@@ -89,9 +89,9 @@ flowchart TB
 
 ## Data Flow
 
-1. **IaC Layer (Ansible + Git):** The Control Node deploys isolated Docker Compose stacks and configures native Ubuntu `rsyslog` across S1–S4 over SSH (`:22`), shifting all host-exposed ports by **+5** to prevent conflicts on shared hardware.
-2. **Metrics (Pull Model):** Telegraf on S1–S4 exposes OS metrics on `:9278`, while Telegraf on S2 additionally polls sensors from 4× HPE iLO 4. Prometheus on S1 (`:9095`) scrapes metrics from all four servers every 15s (with a standby Prometheus instance configured on S3).
-3. **Logs & Events (Push → Kafka → ES):** Ubuntu `rsyslog` (`omkafka`) on S1–S4 and the iLO Python script on S2 push logs to the 3-node Kafka cluster (`S1–S3:9097`, `RF=3`, `ISR=2`). Logstash (active on S2, hot standby on S3 in the same consumer group) parses logs and writes them to the 3-node Elasticsearch cluster (`S1–S3:9205`, `replicas: 1`).
+1. **IaC Layer (Ansible + Git):** The Control Node deploys strictly isolated Docker Compose stacks under `/opt/monitoring/` across S1–S4 over SSH (`:22`), shifting all host-exposed ports by **+5** to prevent conflicts on shared hardware with zero host config pollution.
+2. **Metrics (Pull Model):** Telegraf on S1–S4 exposes OS metrics on `:9278`, while Telegraf on S2 additionally polls sensors from 4× HPE iLO 4 (`/redfish/v1/`). Prometheus on S1 (`:9095`) scrapes metrics from all four servers every 15s (with a standby Prometheus instance configured on S3).
+3. **Logs & Events (Push → Kafka → ES):** Containerized **Filebeat** (mounting `/var/log` read-only) on S1–S4 and the iLO Python collector on S2 push logs to the 3-node Kafka cluster (`S1–S3:9097`, `RF=3`, `ISR=2`). Logstash (active on S2, hot standby on S3 in the same consumer group) parses logs and writes them to the 3-node Elasticsearch cluster (`S1–S3:9205`, `replicas: 1`).
 4. **Visualization & Alerting:** Nginx on S1 (`:448`) acts as a single HTTPS entry point for Grafana (queries Prometheus and ES, sends alerts) and Kibana (log search in ES), with standby UI containers ready on S3.
 
 ## System Behavior on Server Failure
@@ -124,7 +124,7 @@ ansible-playbook -i inventory.ini deploy.yml
 # 3. Re-run HPE iLO 4 out-of-band probe from S2 only
 ansible-playbook -i inventory.ini deploy.yml --tags oob_probe
 
-# 4. Clean teardown (removes only mtel_monitoring resources & rsyslog drop-in)
+# 4. Clean teardown (removes only mtel_monitoring containers, networks & /opt/monitoring)
 ansible-playbook -i inventory.ini teardown.yml
 ```
 
