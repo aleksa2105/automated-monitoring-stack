@@ -1,8 +1,10 @@
+name: {{ compose_project }}
+
 services:
   telegraf:
     image: {{ telegraf_image }}
     restart: unless-stopped
-    mem_limit: 128m
+    mem_limit: 256m
     hostname: {{ inventory_hostname }}
     ports:
       - "{{ telegraf_port }}:{{ telegraf_port }}"
@@ -30,6 +32,9 @@ services:
       - ./config/filebeat.yml:/usr/share/filebeat/filebeat.yml:ro
       - ./data/filebeat:/usr/share/filebeat/data
       - /var/log:/hostfs/var/log:ro
+{% if 'ingestion' in group_names or 'standby' in group_names %}
+      - ./data/ilo:/hostfs/ilo:ro
+{% endif %}
     networks:
       - monitoring_net
 {% if 'quorum' in group_names %}
@@ -52,6 +57,7 @@ services:
       KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: "CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT"
       KAFKA_CONTROLLER_QUORUM_VOTERS: "{% for h in groups['quorum'] %}{{ hostvars[h].node_id }}@{{ hostvars[h].ansible_host }}:{{ kafka_controller_port }}{{ ',' if not loop.last else '' }}{% endfor %}"
       KAFKA_LOG_DIRS: "/var/lib/kafka/data"
+      KAFKA_NUM_PARTITIONS: "3"
       KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: "3"
       KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: "3"
       KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: "2"
@@ -67,7 +73,8 @@ services:
   elasticsearch:
     image: {{ es_image }}
     restart: unless-stopped
-    mem_limit: 2g
+    # 3g cap accommodates 1g JVM heap plus Lucene off-heap page cache
+    mem_limit: 3g
     ports:
       - "{{ es_http_port }}:{{ es_http_port }}"
       - "{{ es_transport_port }}:{{ es_transport_port }}"
@@ -92,12 +99,13 @@ services:
     networks:
       - monitoring_net
 {% endif %}
-{% if 'ingestion' in group_names %}
+{% if 'ingestion' in group_names or 'standby' in group_names %}
 
   logstash:
     image: {{ logstash_image }}
     restart: unless-stopped
-    mem_limit: 1g
+    # 1536m cap gives JRuby/JVM metaspace headroom above the 512m heap
+    mem_limit: 1536m
     environment:
       LS_JAVA_OPTS: "-Xms512m -Xmx512m"
       XPACK_MONITORING_ENABLED: "false"
@@ -105,11 +113,36 @@ services:
       - ./config/logstash.conf:/usr/share/logstash/pipeline/logstash.conf:ro
     networks:
       - monitoring_net
+
+  ilo-collector:
+    image: {{ python_image }}
+{% if 'standby' in group_names %}
+    # Kept cold on S3 until S2 fails to prevent duplicate OOB queries against iLO 4 controllers
+    profiles: ["standby-s2"]
 {% endif %}
-{% if 'ui' in group_names %}
+    restart: unless-stopped
+    mem_limit: 128m
+    command: ["python3", "/opt/ilo_collector.py"]
+    environment:
+      ILO_TARGETS_JSON: '{ {% for h in groups["all"] %}"{{ h }}":"{{ hostvars[h].ilo_ip }}"{{ "," if not loop.last else "" }}{% endfor %} }'
+      ILO_USER: "{{ ilo_user }}"
+      ILO_PASSWORD: "{{ ilo_password }}"
+      POLL_INTERVAL: "{{ ilo_poll_interval }}"
+      HTTP_TIMEOUT: "{{ ilo_http_timeout }}"
+      DATA_DIR: "/data/ilo"
+    volumes:
+      - ./scripts/ilo_collector.py:/opt/ilo_collector.py:ro
+      - ./data/ilo:/data/ilo
+    networks:
+      - monitoring_net
+{% endif %}
+{% if 'ui' in group_names or 'standby' in group_names %}
 
   prometheus:
     image: {{ prometheus_image }}
+{% if 'standby' in group_names %}
+    profiles: ["standby-s1"]
+{% endif %}
     restart: unless-stopped
     mem_limit: 512m
     ports:
@@ -119,6 +152,8 @@ services:
       - "--storage.tsdb.path=/prometheus"
       - "--web.listen-address=0.0.0.0:{{ prometheus_port }}"
       - "--storage.tsdb.retention.time=7d"
+      # Cap staleness lookback to 30s (default 5m) so downed nodes drop from panels rapidly
+      - "--query.lookback-delta=30s"
     volumes:
       - ./config/prometheus.yml:/etc/prometheus/prometheus.yml:ro
       - ./data/prometheus:/prometheus
@@ -127,6 +162,9 @@ services:
 
   grafana:
     image: {{ grafana_image }}
+{% if 'standby' in group_names %}
+    profiles: ["standby-s1"]
+{% endif %}
     restart: unless-stopped
     mem_limit: 256m
     environment:
@@ -135,12 +173,18 @@ services:
       GF_SERVER_ROOT_URL: "https://{{ ansible_host }}:{{ nginx_https_port }}/"
     volumes:
       - ./config/grafana-datasources.yml:/etc/grafana/provisioning/datasources/datasources.yml:ro
+      - ./config/grafana-dashboards.yml:/etc/grafana/provisioning/dashboards/dashboards.yml:ro
+      - ./config/dashboards:/etc/grafana/provisioning/dashboards/json:ro
+      - ./config/grafana-alerts.yml:/etc/grafana/provisioning/alerting/alerts.yml:ro
       - ./data/grafana:/var/lib/grafana
     networks:
       - monitoring_net
 
   kibana:
     image: {{ kibana_image }}
+{% if 'standby' in group_names %}
+    profiles: ["standby-s1"]
+{% endif %}
     restart: unless-stopped
     mem_limit: 768m
     environment:
@@ -155,6 +199,9 @@ services:
 
   nginx:
     image: {{ nginx_image }}
+{% if 'standby' in group_names %}
+    profiles: ["standby-s1"]
+{% endif %}
     restart: unless-stopped
     mem_limit: 128m
     depends_on:
@@ -165,6 +212,36 @@ services:
     volumes:
       - ./config/nginx.conf:/etc/nginx/nginx.conf:ro
       - ./certs:/etc/nginx/certs:ro
+    networks:
+      - monitoring_net
+{% endif %}
+{% if 'clients' in group_names %}
+
+  postgres:
+    image: {{ postgres_image }}
+    restart: unless-stopped
+    mem_limit: 256m
+    cpus: "0.5"
+    environment:
+      POSTGRES_USER: "{{ postgres_user }}"
+      POSTGRES_DB: "{{ postgres_db }}"
+      POSTGRES_PASSWORD: "{{ postgres_password }}"
+    volumes:
+      - ./data/postgres:/var/lib/postgresql/data
+    networks:
+      - monitoring_net
+
+  stress:
+    profiles: ["stress"]
+    image: {{ python_image }}
+    restart: "no"
+    # Cgroup-bounded 90s single-core load to trigger S4 CPU alert without starving shared host cores
+    mem_limit: 512m
+    cpus: "1.0"
+    command:
+      - python3
+      - -c
+      - "import time; end=time.time()+90; x=0\nwhile time.time()<end: x=(x+1)%1000000"
     networks:
       - monitoring_net
 {% endif %}

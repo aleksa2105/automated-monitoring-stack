@@ -5,8 +5,23 @@ filebeat.inputs:
       - /hostfs/var/log/syslog
       - /hostfs/var/log/auth.log
       - /hostfs/var/log/kern.log
+    # Start at EOF on first boot to avoid ingesting multi-million-line historical syslogs on shared hosts
     tail_files: true
     ignore_older: 24h
+    fields:
+      kafka_topic: "{{ kafka_os_logs_topic }}"
+{% if 'ingestion' in group_names or 'standby' in group_names %}
+
+  - type: log
+    enabled: true
+    paths:
+      - /hostfs/ilo/ilo-events.jsonl
+    json.keys_under_root: true
+    json.overwrite_keys: true
+    json.add_error_key: true
+    fields:
+      kafka_topic: "{{ kafka_ilo_events_topic }}"
+{% endif %}
 
 processors:
   - drop_fields:
@@ -15,5 +30,5 @@ processors:
 
 output.kafka:
   hosts: [{% for h in groups['quorum'] %}"{{ hostvars[h].ansible_host }}:{{ kafka_client_port }}"{{ ", " if not loop.last else "" }}{% endfor %}]
-  topic: "{{ kafka_os_logs_topic }}"
+  topic: '%{[fields.kafka_topic]}'
   required_acks: 1

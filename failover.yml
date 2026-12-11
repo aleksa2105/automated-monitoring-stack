@@ -1,0 +1,140 @@
+---
+- name: Failover S1 UI and Prometheus onto S3 standby
+  hosts: standby
+  become: true
+  tags: [failover_s1]
+
+  tasks:
+    - name: Verify standby shifted ports (:448, :9095) are free on S3
+      ansible.builtin.shell: |
+        set -euo pipefail
+        own_ports=$(docker ps -q --filter "label=com.docker.compose.project={{ compose_project }}" 2>/dev/null \
+          | xargs -r -n1 docker port 2>/dev/null | awk -F: '{print $NF}' | sort -u || true)
+        for p in {{ nginx_https_port }} {{ prometheus_port }}; do
+          if ss -H -tuln | awk '{print $5}' | grep -qE ":${p}$" && ! echo "$own_ports" | grep -qx "$p"; then
+            echo "Port collision detected on :${p} on {{ inventory_hostname }}" >&2
+            exit 1
+          fi
+        done
+      args:
+        executable: /bin/bash
+      changed_when: false
+
+    - name: Activate standby-s1 profile (Prometheus, Grafana, Kibana, Nginx) on S3
+      ansible.builtin.command:
+        cmd: docker compose -p {{ compose_project }} --profile standby-s1 up -d
+        chdir: "{{ stack_dir }}"
+      register: s1_up
+      changed_when: >-
+        'Started' in s1_up.stderr or
+        'Created' in s1_up.stderr or
+        'Recreated' in s1_up.stderr
+
+    - name: Wait for standby Prometheus (:9095) and Nginx -> Grafana (:448) on S3
+      ansible.builtin.uri:
+        url: "{{ item }}"
+        validate_certs: false
+      loop:
+        - "http://{{ ansible_host }}:{{ prometheus_port }}/-/ready"
+        - "https://{{ ansible_host }}:{{ nginx_https_port }}/api/health"
+      retries: 15
+      delay: 3
+      register: standby_ui_check
+      until: standby_ui_check.status == 200
+
+- name: Fence S2 iLO 4 collector before activating S3 standby (best-effort if S2 is reachable)
+  hosts: ingestion
+  become: true
+  ignore_unreachable: true
+  tags: [failover_s2]
+
+  tasks:
+    - name: Stop S2 ilo-collector to prevent duplicate OOB queries
+      ansible.builtin.command:
+        cmd: docker compose -p {{ compose_project }} stop ilo-collector
+        chdir: "{{ stack_dir }}"
+      failed_when: false
+
+- name: Failover S2 iLO 4 collector onto S3 standby
+  hosts: standby
+  become: true
+  tags: [failover_s2]
+
+  tasks:
+    - name: Activate standby-s2 profile (ilo-collector) on S3
+      ansible.builtin.command:
+        cmd: docker compose -p {{ compose_project }} --profile standby-s2 up -d
+        chdir: "{{ stack_dir }}"
+      register: s2_up
+      changed_when: >-
+        'Started' in s2_up.stderr or
+        'Created' in s2_up.stderr or
+        'Recreated' in s2_up.stderr
+
+    - name: Verify hot-standby Logstash and standby ilo-collector are running on S3
+      ansible.builtin.command:
+        cmd: docker compose -p {{ compose_project }} --profile standby-s2 ps --status running --services
+        chdir: "{{ stack_dir }}"
+      register: s3_running
+      changed_when: false
+      failed_when: "'logstash' not in s3_running.stdout_lines or 'ilo-collector' not in s3_running.stdout_lines"
+
+- name: Failback S3 cold-standby profiles
+  hosts: standby
+  become: true
+  tags: [failback]
+
+  tasks:
+    - name: Stop and remove cold-standby UI and iLO collector containers on S3
+      ansible.builtin.command:
+        cmd: >-
+          docker compose -p {{ compose_project }}
+          --profile standby-s1 --profile standby-s2
+          rm -s -f prometheus grafana kibana nginx ilo-collector
+        chdir: "{{ stack_dir }}"
+
+- name: Restore primary services on S1 and S2
+  hosts: ui,ingestion
+  become: true
+  tags: [failback]
+
+  tasks:
+    - name: Ensure primary stack containers are running
+      ansible.builtin.command:
+        cmd: docker compose -p {{ compose_project }} up -d
+        chdir: "{{ stack_dir }}"
+      register: primary_up
+      changed_when: >-
+        'Started' in primary_up.stderr or
+        'Created' in primary_up.stderr or
+        'Recreated' in primary_up.stderr
+
+- name: Verify cluster health after failback
+  hosts: ui
+  become: true
+  tags: [failback]
+
+  tasks:
+    - name: Verify 3-node Elasticsearch quorum and primary UI on S1
+      ansible.builtin.uri:
+        url: "http://{{ ansible_host }}:{{ es_http_port }}/_cluster/health?wait_for_nodes=3&timeout=30s"
+        return_content: true
+      register: es_health
+      retries: 10
+      delay: 5
+      until:
+        - es_health.status == 200
+        - es_health.json.number_of_nodes == 3
+        - es_health.json.status in ['green', 'yellow']
+
+    - name: Verify primary Prometheus (:9095) and Grafana (:448) on S1
+      ansible.builtin.uri:
+        url: "{{ item }}"
+        validate_certs: false
+      loop:
+        - "http://{{ ansible_host }}:{{ prometheus_port }}/-/ready"
+        - "https://{{ ansible_host }}:{{ nginx_https_port }}/api/health"
+      retries: 10
+      delay: 3
+      register: primary_ui_check
+      until: primary_ui_check.status == 200

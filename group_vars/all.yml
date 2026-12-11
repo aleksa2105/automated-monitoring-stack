@@ -1,5 +1,4 @@
 ---
-# Per-host SSH & sudo credentials loaded automatically from group_vars/vault.yml
 ansible_user: "{{ ssh_creds[inventory_hostname].user }}"
 ansible_password: "{{ ssh_creds[inventory_hostname].pass }}"
 ansible_become_password: "{{ ssh_creds[inventory_hostname].sudo_pass | default(ssh_creds[inventory_hostname].pass, true) }}"
@@ -7,7 +6,7 @@ ansible_become_password: "{{ ssh_creds[inventory_hostname].sudo_pass | default(s
 stack_dir: /opt/monitoring
 compose_project: mtel_monitoring
 
-# Shifted host ports (+5 offset policy)
+# Host ports shifted by +5 to avoid collisions on shared servers
 nginx_https_port: 448
 prometheus_port: 9095
 kafka_client_port: 9097
@@ -16,7 +15,6 @@ es_http_port: 9205
 es_transport_port: 9305
 telegraf_port: 9278
 
-# Pinned container images
 kafka_image: apache/kafka:3.8.1
 es_image: docker.elastic.co/elasticsearch/elasticsearch:8.15.3
 logstash_image: docker.elastic.co/logstash/logstash:8.15.3
@@ -26,13 +24,21 @@ grafana_image: grafana/grafana:11.2.2
 telegraf_image: telegraf:1.32
 filebeat_image: docker.elastic.co/beats/filebeat:8.15.3
 nginx_image: nginx:1.27-alpine
+python_image: python:3.12-alpine
+postgres_image: postgres:16-alpine
 
-# Deterministic 22-char base64url UUID for 3-node Kafka KRaft cluster
+# Fixed 22-char base64url UUID required for deterministic 3-node Kafka KRaft formatting
 kafka_cluster_id: "MkU3OEVBNTcwNTJENDM2Qk"
 kafka_os_logs_topic: "os-logs"
+kafka_ilo_events_topic: "ilo-events"
 
-# UI & optional HPE iLO 4 credentials (override via -e or group_vars/vault.yml in Day 2)
+ilo_poll_interval: 15
+ilo_http_timeout: 10
+
 grafana_admin_user: "admin"
-grafana_admin_password: "changeme-mtel"
-ilo_user: "administrator"
-ilo_password: "changeme"
+grafana_admin_password: "{{ vault_grafana_password | default('changeme-mtel', true) }}"
+ilo_user: "{{ vault_ilo_user | default('administrator', true) }}"
+ilo_password: "{{ vault_ilo_password | default('changeme', true) }}"
+postgres_user: "monitoring"
+postgres_db: "monitoring"
+postgres_password: "{{ vault_postgres_password | default('monitoring-mtel', true) }}"

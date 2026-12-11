@@ -121,10 +121,15 @@ ansible-playbook -i inventory.ini deploy.yml --tags preflight
 # 2. Deploy the monitoring stack across S1–S4 (idempotent)
 ansible-playbook -i inventory.ini deploy.yml
 
-# 3. Re-run HPE iLO 4 out-of-band probe from S2 only
-ansible-playbook -i inventory.ini deploy.yml --tags oob_probe
+# 3. Activate S3 standby profiles on S1 or S2 failure, and failback after recovery
+ansible-playbook -i inventory.ini failover.yml --tags failover_s1
+ansible-playbook -i inventory.ini failover.yml --tags failover_s2
+ansible-playbook -i inventory.ini failover.yml --tags failback
 
-# 4. Clean teardown (removes only mtel_monitoring containers, networks & /opt/monitoring)
+# 4. Trigger bounded 90s single-core CPU load on S4 (1.0 CPU / 512m RAM cgroup cap)
+ansible s4 -i inventory.ini -b -m command -a "chdir=/opt/monitoring docker compose -p mtel_monitoring --profile stress up -d stress"
+
+# 5. Teardown (removes only mtel_monitoring containers, profiles, networks & /opt/monitoring)
 ansible-playbook -i inventory.ini teardown.yml
 ```
 

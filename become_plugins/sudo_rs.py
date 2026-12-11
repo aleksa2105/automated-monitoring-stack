@@ -1,6 +1,6 @@
-# Minimal Ansible become plugin for Ubuntu 26.04+/26.10 sudo-rs compatibility.
+# Ansible become plugin for Ubuntu 26.04+/26.10 sudo-rs compatibility.
 # sudo-rs wraps `-p <prompt>` as `[sudo: <prompt>] Password:`, which fails
-# built-in sudo.py's `startswith(prompt)` check. No changes needed on target hosts.
+# built-in sudo.py's `startswith(prompt)` check.
 from __future__ import annotations
 
 DOCUMENTATION = """

@@ -1,5 +1,5 @@
 ---
-- name: Cleanly Tear Down Automated Monitoring Stack (Scoped to mtel_monitoring)
+- name: Tear Down Automated Monitoring Stack (Scoped to mtel_monitoring)
   hosts: all
   become: true
   vars:
@@ -11,25 +11,28 @@
         path: "{{ stack_dir }}/docker-compose.yml"
       register: compose_file
 
-    - name: Stop and remove mtel_monitoring containers and network
+    - name: Stop and remove all mtel_monitoring containers (including standby and workload profiles)
       ansible.builtin.command:
-        cmd: docker compose -p {{ compose_project }} down -v --remove-orphans
+        cmd: >-
+          docker compose -p {{ compose_project }}
+          --profile standby-s1 --profile standby-s2 --profile stress
+          down -v --remove-orphans
         chdir: "{{ stack_dir }}"
       when: compose_file.stat.exists
 
-    - name: Remove isolated rsyslog Kafka drop-in
+    - name: Remove legacy rsyslog drop-in if present
       ansible.builtin.file:
         path: /etc/rsyslog.d/90-monitoring-kafka.conf
         state: absent
       register: rsyslog_removed
 
-    - name: Restart rsyslog if drop-in was removed
+    - name: Restart rsyslog if legacy drop-in was removed
       ansible.builtin.service:
         name: rsyslog
         state: restarted
       when: rsyslog_removed.changed
 
-    - name: Remove isolated Elasticsearch sysctl drop-in
+    - name: Remove Elasticsearch sysctl drop-in
       ansible.builtin.file:
         path: /etc/sysctl.d/99-monitoring-es.conf
         state: absent

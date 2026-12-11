@@ -1,0 +1,172 @@
+apiVersion: 1
+
+groups:
+  - orgId: 1
+    name: mtel-monitoring-alerts
+    folder: Monitoring
+    interval: 10s
+    rules:
+      - uid: mtel-client-down
+        title: ClientNodeDown (S4)
+        condition: C
+        for: 10s
+        noDataState: Alerting
+        execErrState: Error
+        annotations:
+          summary: "Monitored client S4 (10.1.3.19:9278) is unreachable; check OOB iLO 4 (10.1.3.18)"
+        data:
+          - refId: A
+            relativeTimeRange: { from: 300, to: 0 }
+            datasourceUid: prometheus
+            model:
+              expr: 'up{node="s4",job="telegraf"}'
+              instant: true
+              refId: A
+          - refId: B
+            relativeTimeRange: { from: 300, to: 0 }
+            datasourceUid: __expr__
+            model:
+              datasource: { type: __expr__, uid: __expr__ }
+              expression: A
+              reducer: last
+              refId: B
+              settings: { mode: dropNN }
+              type: reduce
+          - refId: C
+            relativeTimeRange: { from: 300, to: 0 }
+            datasourceUid: __expr__
+            model:
+              conditions:
+                - evaluator: { params: [1], type: lt }
+                  operator: { type: and }
+                  query: { params: [C] }
+                  reducer: { params: [], type: last }
+                  type: query
+              datasource: { type: __expr__, uid: __expr__ }
+              expression: B
+              refId: C
+              type: threshold
+
+      - uid: mtel-client-cpu
+        title: ClientHighCPU (S4)
+        condition: C
+        for: 10s
+        noDataState: OK
+        execErrState: Error
+        annotations:
+          summary: "High per-core CPU utilization (>85%) detected on client S4"
+        data:
+          - refId: A
+            relativeTimeRange: { from: 300, to: 0 }
+            datasourceUid: prometheus
+            model:
+              # Per-core max catches single-core cgroup-bounded load on 24-core bare-metal hosts
+              expr: 'max by (node) (100 - cpu_usage_idle{node="s4",cpu!="cpu-total"})'
+              instant: true
+              refId: A
+          - refId: B
+            relativeTimeRange: { from: 300, to: 0 }
+            datasourceUid: __expr__
+            model:
+              datasource: { type: __expr__, uid: __expr__ }
+              expression: A
+              reducer: last
+              refId: B
+              settings: { mode: dropNN }
+              type: reduce
+          - refId: C
+            relativeTimeRange: { from: 300, to: 0 }
+            datasourceUid: __expr__
+            model:
+              conditions:
+                - evaluator: { params: [85], type: gt }
+                  operator: { type: and }
+                  query: { params: [C] }
+                  reducer: { params: [], type: last }
+                  type: query
+              datasource: { type: __expr__, uid: __expr__ }
+              expression: B
+              refId: C
+              type: threshold
+
+      - uid: mtel-ilo-hw-degraded
+        title: HardwareSensorDegraded (HPE iLO 4)
+        condition: C
+        for: 15s
+        noDataState: OK
+        execErrState: Error
+        annotations:
+          summary: "HPE iLO 4 reports Warning or Critical health on system, PSU, fan, or RAID"
+        data:
+          - refId: A
+            relativeTimeRange: { from: 300, to: 0 }
+            datasourceUid: prometheus
+            model:
+              expr: 'max by (target_node) (ilo_psu_health or ilo_system_health or ilo_fan_health or ilo_storage_health)'
+              instant: true
+              refId: A
+          - refId: B
+            relativeTimeRange: { from: 300, to: 0 }
+            datasourceUid: __expr__
+            model:
+              datasource: { type: __expr__, uid: __expr__ }
+              expression: A
+              reducer: last
+              refId: B
+              settings: { mode: dropNN }
+              type: reduce
+          - refId: C
+            relativeTimeRange: { from: 300, to: 0 }
+            datasourceUid: __expr__
+            model:
+              conditions:
+                - evaluator: { params: [0], type: gt }
+                  operator: { type: and }
+                  query: { params: [C] }
+                  reducer: { params: [], type: last }
+                  type: query
+              datasource: { type: __expr__, uid: __expr__ }
+              expression: B
+              refId: C
+              type: threshold
+
+      - uid: mtel-quorum-degraded
+        title: QuorumNodeDegraded (S1–S3)
+        condition: C
+        for: 10s
+        noDataState: Alerting
+        execErrState: Error
+        annotations:
+          summary: "Monitoring quorum cluster has fewer than 3 healthy nodes"
+        data:
+          - refId: A
+            relativeTimeRange: { from: 300, to: 0 }
+            datasourceUid: prometheus
+            model:
+              expr: 'count(up{role="quorum",job="telegraf"} == 1)'
+              instant: true
+              refId: A
+          - refId: B
+            relativeTimeRange: { from: 300, to: 0 }
+            datasourceUid: __expr__
+            model:
+              datasource: { type: __expr__, uid: __expr__ }
+              expression: A
+              reducer: last
+              refId: B
+              settings: { mode: dropNN }
+              type: reduce
+          - refId: C
+            relativeTimeRange: { from: 300, to: 0 }
+            datasourceUid: __expr__
+            model:
+              conditions:
+                - evaluator: { params: [3], type: lt }
+                  operator: { type: and }
+                  query: { params: [C] }
+                  reducer: { params: [], type: last }
+                  type: query
+              datasource: { type: __expr__, uid: __expr__ }
+              expression: B
+              refId: C
+              type: threshold

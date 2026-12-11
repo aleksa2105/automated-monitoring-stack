@@ -1,7 +1,6 @@
 ---
-# Copy to group_vars/vault.yml (gitignored) and fill in per-server SSH credentials.
+# Copy to group_vars/vault.yml (gitignored) and populate per-server credentials.
 # Optional: encrypt with `ansible-vault encrypt group_vars/vault.yml`
-# Optional field per host: `sudo_pass` (defaults to `pass` if omitted or empty).
 ssh_creds:
   s1:
     user: ""
@@ -19,3 +18,9 @@ ssh_creds:
     user: ""
     pass: ""
     # sudo_pass: ""
+
+# Optional overrides for service credentials (fall back to group_vars/all.yml if omitted)
+# vault_ilo_user: "administrator"
+# vault_ilo_password: ""
+# vault_grafana_password: ""
+# vault_postgres_password: ""

@@ -1,9 +1,14 @@
 input {
   kafka {
     bootstrap_servers => "{% for h in groups['quorum'] %}{{ hostvars[h].ansible_host }}:{{ kafka_client_port }}{{ ',' if not loop.last else '' }}{% endfor %}"
-    topics => ["{{ kafka_os_logs_topic }}"]
+    topics => ["{{ kafka_os_logs_topic }}", "{{ kafka_ilo_events_topic }}"]
     group_id => "logstash-monitoring"
-    auto_offset_reset => "latest"
+    # Consume from earliest on new consumer groups so startup bursts (e.g., initial iLO IML tail) are not skipped
+    auto_offset_reset => "earliest"
+    decorate_events => "basic"
+    # Tuned for fast automatic partition rebalance from S2 to hot-standby S3
+    session_timeout_ms => "10000"
+    heartbeat_interval_ms => "3000"
     codec => "plain"
   }
 }
@@ -15,6 +20,7 @@ filter {
       skip_on_invalid_json => true
     }
   }
+  # Flatten Filebeat's host object into a string to match existing os-logs-* mapping
   if [host][name] {
     mutate {
       replace => { "host" => "%{[host][name]}" }
@@ -23,8 +29,15 @@ filter {
 }
 
 output {
-  elasticsearch {
-    hosts => [{% for h in groups['quorum'] %}"http://{{ hostvars[h].ansible_host }}:{{ es_http_port }}"{{ ", " if not loop.last else "" }}{% endfor %}]
-    index => "os-logs-%{+YYYY.MM.dd}"
+  if [source] == "ilo4-iml" or [@metadata][kafka][topic] == "{{ kafka_ilo_events_topic }}" {
+    elasticsearch {
+      hosts => [{% for h in groups['quorum'] %}"http://{{ hostvars[h].ansible_host }}:{{ es_http_port }}"{{ ", " if not loop.last else "" }}{% endfor %}]
+      index => "ilo-events-%{+YYYY.MM.dd}"
+    }
+  } else {
+    elasticsearch {
+      hosts => [{% for h in groups['quorum'] %}"http://{{ hostvars[h].ansible_host }}:{{ es_http_port }}"{{ ", " if not loop.last else "" }}{% endfor %}]
+      index => "os-logs-%{+YYYY.MM.dd}"
+    }
   }
 }

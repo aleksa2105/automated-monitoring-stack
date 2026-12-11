@@ -1,11 +1,13 @@
 [agent]
-  interval = "15s"
-  flush_interval = "15s"
+  interval = "5s"
+  flush_interval = "5s"
   hostname = "{{ inventory_hostname }}"
 
 [[outputs.prometheus_client]]
   listen = ":{{ telegraf_port }}"
   metric_version = 2
+  # Expire stale metrics quickly so stopped collectors do not linger in Prometheus
+  expiration_interval = "20s"
 
 [[inputs.cpu]]
   percpu = true
@@ -17,52 +19,18 @@
 
 [[inputs.disk]]
   ignore_fs = ["tmpfs", "devtmpfs", "devfs", "iso9660", "overlay", "aufs", "squashfs", "nsfs"]
-{% if 'ingestion' in group_names %}
+{% if 'ingestion' in group_names or 'standby' in group_names %}
 
-# Out-of-Band HPE iLO 4 reachability across all 4 physical servers
-[[inputs.net_response]]
-  protocol = "tcp"
-  address = "10.1.3.10:443"
-  timeout = "5s"
-  [inputs.net_response.tags]
-    target_node = "s1"
-
-[[inputs.net_response]]
-  protocol = "tcp"
-  address = "10.1.3.14:443"
-  timeout = "5s"
-  [inputs.net_response.tags]
-    target_node = "s2"
-
-[[inputs.net_response]]
-  protocol = "tcp"
-  address = "10.1.3.16:443"
-  timeout = "5s"
-  [inputs.net_response.tags]
-    target_node = "s3"
-
-[[inputs.net_response]]
-  protocol = "tcp"
-  address = "10.1.3.18:443"
-  timeout = "5s"
-  [inputs.net_response.tags]
-    target_node = "s4"
-{% if ilo_user | length > 0 and ilo_password | length > 0 %}
-
-# Built-in HPE iLO 4 Redfish REST health polling (enabled when ilo_user/ilo_password are set)
-[[inputs.http]]
-  urls = [
-{% for h in groups['all'] %}
-    "https://{{ hostvars[h].ilo_ip }}/redfish/v1/Systems/1/",
-    "https://{{ hostvars[h].ilo_ip }}/redfish/v1/Chassis/1/Thermal/",
-    "https://{{ hostvars[h].ilo_ip }}/redfish/v1/Chassis/1/Power/"{{ "," if not loop.last else "" }}
-{% endfor %}
-  ]
-  username = "{{ ilo_user }}"
-  password = "{{ ilo_password }}"
-  insecure_skip_verify = true
-  timeout = "10s"
-  data_format = "json"
-  name_override = "ilo_redfish"
+# Scrapes local ilo-collector container (active on S2, standby-s2 profile on S3)
+[[inputs.prometheus]]
+  urls = ["http://ilo-collector:9279/metrics"]
+  # Match outputs.prometheus_client metric_version = 2 so metric names stay verbatim without a _gauge suffix
+  metric_version = 2
+  interval = "{{ ilo_poll_interval }}s"
+  response_timeout = "10s"
 {% endif %}
+{% if 'clients' in group_names %}
+
+[[inputs.postgresql]]
+  address = "host=postgres user={{ postgres_user }} password={{ postgres_password }} dbname={{ postgres_db }} sslmode=disable"
 {% endif %}
